@@ -59,7 +59,7 @@ bool writeChunk(int outputFD, const char* buffer, size_t length, size_t offset) 
   return true;
 }
 bool downloadChunk(const string& serverIP, int port, const string& filename,
-                   size_t offset, size_t length, size_t chunkNumber, int outputFD) {
+                   size_t offset, size_t length, int outputFD) {
   //create socket endpoint
   int clientSocket = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -154,17 +154,19 @@ bool downloadChunk(const string& serverIP, int port, const string& filename,
   }
 
 
-  cout << "Downloaded chunk: "
-    << chunkNumber
-    << ": " << totalReceived << " bytes" << endl;
   close(clientSocket);
   return true;
 
 
 }
+struct PeerEndpoint {
+  string ip;
+  int port;
+};
+
 //worker function for downloading chunks
 void downloadWorker(int threadID, int threadCount,
-                    const string& serverIP, int port, const string& filename,
+                    const vector<PeerEndpoint>& peers, const string& filename,
                     size_t fileSize, size_t chunkSize, atomic<bool>& failed, int outputFD) {
 
   size_t totalChunks = (fileSize + chunkSize -1)/chunkSize;
@@ -173,10 +175,15 @@ void downloadWorker(int threadID, int threadCount,
     size_t offset = chunkNumber * chunkSize;
     size_t length =min(chunkSize, fileSize-offset);
     cout << "Thread " << threadID << " downloading chunk " << chunkNumber << endl;
-    if (!downloadChunk(serverIP, port, filename, offset, length, chunkNumber, outputFD)) {
+    const size_t peerIndex = chunkNumber % peers.size();
+    const PeerEndpoint& peer = peers[peerIndex];
+    if (!downloadChunk(peer.ip, peer.port, filename, offset, length, outputFD)) {
       failed = true;
       return;
     }
+
+    cout << "Downloaded chunk " << chunkNumber << ": " << length
+         << " bytes from peer " << (peerIndex + 1) << endl;
   }
 }
 
@@ -186,15 +193,24 @@ int main() {
   ifstream config("peerDownloadConfig.cfg");
 
 
- string serverIP;
-  int port;
+  PeerEndpoint firstPeer;
   string filename;
   off_t sizeInBytes;
 
-  if (!(config >> serverIP >> port >> filename >> sizeInBytes) ||
-  port < 1 || port > 65535 || sizeInBytes < 0) {
+  if (!(config >> firstPeer.ip >> firstPeer.port >> filename >> sizeInBytes) ||
+      firstPeer.port < 1 || firstPeer.port > 65535 || sizeInBytes < 0) {
     cerr << "Invalid download config\n";
     return 1;
+  }
+
+  vector<PeerEndpoint> peers{firstPeer};
+  PeerEndpoint peer;
+  while (config >> peer.ip) {
+    if (!(config >> peer.port) || peer.port < 1 || peer.port > 65535) {
+      cerr << "Invalid additional peer in download config\n";
+      return 1;
+    }
+    peers.push_back(peer);
   }
 
   const size_t fileSize = static_cast<size_t>(sizeInBytes);
@@ -223,7 +239,7 @@ int main() {
   //create thread for each worker
   for(int i =0; i<threadCount;i++){
     workers.emplace_back(downloadWorker, i, threadCount,
-      cref(serverIP), port, cref(filename),
+      cref(peers), cref(filename),
       fileSize, chunkSize, ref(failed), outputFD);
 
   }
