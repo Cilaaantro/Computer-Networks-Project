@@ -164,6 +164,21 @@ struct PeerEndpoint {
   int port;
 };
 
+bool readPeerPort(istream& config, PeerEndpoint& peer) {
+  in_addr address{};
+  if (inet_pton(AF_INET, peer.ip.c_str(), &address) != 1) {
+    cerr << "Invalid peer address in peerDownloadConfig.cfg: " << peer.ip
+         << ". Expected an IPv4 address.\n";
+    return false;
+  }
+  if (!(config >> peer.port) || peer.port < 1 || peer.port > 65535) {
+    cerr << "Invalid or missing port for " << peer.ip
+         << " in peerDownloadConfig.cfg. Expected a port from 1 to 65535.\n";
+    return false;
+  }
+  return true;
+}
+
 //worker function for downloading chunks
 void downloadWorker(int threadID, int threadCount,
                     const vector<PeerEndpoint>& peers, const string& filename,
@@ -178,6 +193,8 @@ void downloadWorker(int threadID, int threadCount,
     const size_t peerIndex = chunkNumber % peers.size();
     const PeerEndpoint& peer = peers[peerIndex];
     if (!downloadChunk(peer.ip, peer.port, filename, offset, length, outputFD)) {
+      cerr << ("Failed to download chunk " + to_string(chunkNumber) + " from " +
+               peer.ip + ":" + to_string(peer.port) + "\n");
       failed = true;
       return;
     }
@@ -197,17 +214,23 @@ int main() {
   string filename;
   off_t sizeInBytes;
 
-  if (!(config >> firstPeer.ip >> firstPeer.port >> filename >> sizeInBytes) ||
-      firstPeer.port < 1 || firstPeer.port > 65535 || sizeInBytes < 0) {
-    cerr << "Invalid download config\n";
+  if (!(config >> firstPeer.ip)) {
+    cerr << "Cannot read the first peer from peerDownloadConfig.cfg.\n";
+    return 1;
+  }
+  if (!readPeerPort(config, firstPeer)) {
+    return 1;
+  }
+  if (!(config >> filename >> sizeInBytes) || sizeInBytes < 0) {
+    cerr << "Expected a filename and byte count after the first peer in "
+         << "peerDownloadConfig.cfg.\n";
     return 1;
   }
 
   vector<PeerEndpoint> peers{firstPeer};
   PeerEndpoint peer;
   while (config >> peer.ip) {
-    if (!(config >> peer.port) || peer.port < 1 || peer.port > 65535) {
-      cerr << "Invalid additional peer in download config\n";
+    if (!readPeerPort(config, peer)) {
       return 1;
     }
     peers.push_back(peer);
