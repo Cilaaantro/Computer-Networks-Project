@@ -58,7 +58,8 @@ bool writeChunk(int outputFD, const char* buffer, size_t length, size_t offset) 
   }
   return true;
 }
-bool downloadChunk(const string& serverIP, int port, size_t offset, size_t length, size_t chunkNumber, int outputFD) {
+bool downloadChunk(const string& serverIP, int port, const string& filename,
+                   size_t offset, size_t length, size_t chunkNumber, int outputFD) {
   //create socket endpoint
   int clientSocket = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -92,9 +93,8 @@ bool downloadChunk(const string& serverIP, int port, size_t offset, size_t lengt
 
 
   //request message
-  string request = "GET test.txt "  +
-                to_string(offset) + " " +
-                to_string(length) + "\n";
+  string request = "GET " + filename + " " +
+                   to_string(offset) + " " + to_string(length) + "\n";
   size_t totalSent = 0;
 
   //keep sending request until its fully sent
@@ -113,7 +113,7 @@ bool downloadChunk(const string& serverIP, int port, size_t offset, size_t lengt
 
     totalSent += bytesSent;
   }
-  cout << "Requested test.txt" << endl;
+  cout << "Requested " << filename << endl;
 
   string response;
 
@@ -163,7 +163,9 @@ bool downloadChunk(const string& serverIP, int port, size_t offset, size_t lengt
 
 }
 //worker function for downloading chunks
-void downloadWorker(int threadID, int threadCount, const string& serverIP, int port, size_t fileSize, size_t chunkSize, atomic<bool>& failed,int outputFD) {
+void downloadWorker(int threadID, int threadCount,
+                    const string& serverIP, int port, const string& filename,
+                    size_t fileSize, size_t chunkSize, atomic<bool>& failed, int outputFD) {
 
   size_t totalChunks = (fileSize + chunkSize -1)/chunkSize;
 
@@ -171,7 +173,7 @@ void downloadWorker(int threadID, int threadCount, const string& serverIP, int p
     size_t offset = chunkNumber * chunkSize;
     size_t length =min(chunkSize, fileSize-offset);
     cout << "Thread " << threadID << " downloading chunk " << chunkNumber << endl;
-    if (!downloadChunk(serverIP, port, offset, length, chunkNumber,outputFD)) {
+    if (!downloadChunk(serverIP, port, filename, offset, length, chunkNumber, outputFD)) {
       failed = true;
       return;
     }
@@ -184,21 +186,24 @@ int main() {
   ifstream config("peerDownloadConfig.cfg");
 
 
-  string serverIP;
+ string serverIP;
   int port;
+  string filename;
+  off_t sizeInBytes;
 
-  if (!(config >> serverIP >> port) ||
-    port < 1 || port > 65535) {
-    cerr << "invalid config";
+  if (!(config >> serverIP >> port >> filename >> sizeInBytes) ||
+  port < 1 || port > 65535 || sizeInBytes < 0) {
+    cerr << "Invalid download config\n";
     return 1;
   }
 
-  const size_t fileSize = 1850751;
+  const size_t fileSize = static_cast<size_t>(sizeInBytes);
   const size_t chunkSize = 1024;
 
   const int threadCount=3;
 
-  int outputFD = open("downloaded_test.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
+  const string outputPath = "downloaded_" + filename;
+  int outputFD = open(outputPath.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
   if (outputFD < 0) {
     perror("failed to create output file");
@@ -218,7 +223,8 @@ int main() {
   //create thread for each worker
   for(int i =0; i<threadCount;i++){
     workers.emplace_back(downloadWorker, i, threadCount,
-    cref(serverIP), port, fileSize,chunkSize,ref(failed), outputFD);
+      cref(serverIP), port, cref(filename),
+      fileSize, chunkSize, ref(failed), outputFD);
 
   }
 
