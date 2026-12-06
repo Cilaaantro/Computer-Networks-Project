@@ -1,9 +1,17 @@
-peerDownloadConfig.cfg
-serverThreadConfig.cfg
+# build output
+tracker
+peer
+*.o
+peer1/
+peer2/
+peer3/
 
+# runtime data
+demo_run/
+torrents/
+cache/
+shared/
 
-peer_client
-peer_server
-
+# course files
 CS4390-5390-project.pptx
 project-CS4390-501.pdf

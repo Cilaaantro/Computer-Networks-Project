@@ -10,6 +10,9 @@
 #include <fcntl.h>
 #include <time.h>
 #include <dirent.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <sys/time.h>
 
 //prevent 2 workers from creating or modifying tracker file simultaneously
 //for managing concurrency
@@ -17,6 +20,10 @@ pthread_mutex_t trackerMutex = PTHREAD_MUTEX_INITIALIZER;
 
 //global variable for storing the tracker directory
 char trackerDir[256];
+
+//seconds without an updatetracker after which a peer is considered dead
+//(optional third line of sconfig; 0 disables removal)
+long long peerTimeout = 0;
 
 //helper to send message to peer
 int sendAll(int sock, const char *message){
@@ -119,7 +126,7 @@ void handleList(int clientSock){
 
     pthread_mutex_unlock(&trackerMutex);
 
-    char response[512];
+    char response[1024];
 
     snprintf(response, sizeof(response), "<REP LIST %d>\n", count);
 
@@ -128,7 +135,7 @@ void handleList(int clientSock){
         return;
 
     for(int i =0; i < count; i++){
-        snprintf(response, sizeof(response), "<%d %s %s %s>\n", i+1, filenames[i], filesizes[i], md5s[i]);
+        snprintf(response, sizeof(response), "<%d %.255s %.63s %.63s>\n", i+1, filenames[i], filesizes[i], md5s[i]);
 
         if(sendAll(clientSock, response)< 0)
             return;
@@ -159,6 +166,7 @@ void handleCreateTracker(int clientSock, const char *message){
     //send failure if filename is unsafe
     if(strstr(filename, "..") != NULL || strchr(filename, '/') != NULL){
         send(clientSock, RESP_CREATE_TRACKER_FAILURE, strlen(RESP_CREATE_TRACKER_FAILURE), 0);
+        return;
     }
 
     char path[1024];
@@ -241,6 +249,11 @@ void handleGet(int clientSock, const char * message){
         printf("Invalid GET request.\n");
         return;
     }
+
+    //the spec format is "<GET filename.track >", so drop the space before '>'
+    size_t nameLen = strlen(filename);
+    while(nameLen > 0 && (filename[nameLen - 1] == ' ' || filename[nameLen - 1] == '\t'))
+        filename[--nameLen] = '\0';
 
     if(strstr(filename, "..") != NULL || strchr(filename, '/') != NULL || strchr(filename, '\\')){
         printf("Invalid tracker filename.\n");
@@ -327,7 +340,9 @@ void handleUpdateTracker(int clientSock, const char *message){
 
     //check if the update tracker is valid
     if (parsed != 5 || strstr(filename, "..") != NULL || strchr(filename, '/') || strchr(filename, '\\') != NULL){
-        sendAll(clientSock, "Invalid update tracker.\n");
+        char reply[512];
+        snprintf(reply, sizeof(reply), RESP_UPDATE_TRACKER_FAILURE, parsed >= 1 ? filename : "?");
+        sendAll(clientSock, reply);
         return;
     }
 
@@ -412,6 +427,17 @@ void handleUpdateTracker(int clientSock, const char *message){
     int fail = 0;
 
     for(int i = 0; i< count; i++){
+        //spec: remove entries of dead peers (no update within the timeout)
+        if(i >= 4 && peerTimeout > 0){
+            char peerIP[64], peerPort[16];
+            long long stamp;
+            if(sscanf(lines[i], "%63[^:]:%15[^:]:%*[^:]:%*[^:]:%lld", peerIP, peerPort, &stamp) == 3 &&
+               !(strcmp(peerIP, ip) == 0 && strcmp(peerPort, port) == 0) &&
+               (long long)theTime - stamp > peerTimeout){
+                printf("Removed dead peer %s:%s from %s.track\n", peerIP, peerPort, filename);
+                continue;
+            }
+        }
         if(fputs(lines[i], file) == EOF){
             fail = 1;
             break;
@@ -481,8 +507,22 @@ void *handleClient(void  *arg){
 
     char buffer[2048];
 
-    //recieve data sent by connected peer
-    ssize_t bytesRecv = recv(clientSock, buffer, sizeof(buffer) - 1, 0);
+    //recieve data sent by connected peer, until the command's newline
+    //(TCP may deliver one message in several pieces)
+    struct timeval timeout = {5, 0};
+    setsockopt(clientSock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+
+    ssize_t bytesRecv = 0;
+    while((size_t)bytesRecv < sizeof(buffer) - 1){
+        ssize_t got = recv(clientSock, buffer + bytesRecv, sizeof(buffer) - 1 - bytesRecv, 0);
+        if(got < 0 && errno == EINTR) continue;
+        if(got <= 0){
+            if(bytesRecv == 0) bytesRecv = got;
+            break;
+        }
+        bytesRecv += got;
+        if(memchr(buffer, '\n', (size_t)bytesRecv) != NULL) break;
+    }
 
     if(bytesRecv > 0){
         buffer[bytesRecv] = '\0';
@@ -543,11 +583,24 @@ int handleConfig(int *port, char *directory, size_t dirSize){
 
     strcpy(directory, line);
 
+    //optional third line: dead-peer timeout in seconds
+    if(fgets(line, sizeof(line), file) != NULL){
+        long long t;
+        if(sscanf(line, " %lld", &t) == 1 && t >= 0)
+            peerTimeout = t;
+    }
+
     fclose(file);
     return 0;
 }
 
 int main(void){
+    //print each line immediately even when output goes to a pipe or file
+    setvbuf(stdout, NULL, _IOLBF, 0);
+
+    //a peer that disconnects early must not terminate the tracker
+    signal(SIGPIPE, SIG_IGN);
+
     //initialize variables for server and client sockets
     int servSock;
     int clientSock;
@@ -581,9 +634,16 @@ int main(void){
         return 1;
     }
 
+    //create the tracker folder if it does not exist yet
+    if(mkdir(trackerDir, 0755) != 0 && errno != EEXIST){
+        perror("mkdir tracker folder");
+        return 1;
+    }
+
     printf("Configuration complete:\n");
     printf("Port: %d\n", port);
     printf("Directory: %s\n", trackerDir);
+    printf("Dead-peer timeout: %lld s%s\n", peerTimeout, peerTimeout ? "" : " (disabled)");
 
     //initialize server address
     memset(&servAddr, 0, sizeof(servAddr));
