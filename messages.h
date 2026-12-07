@@ -39,7 +39,7 @@
 #define RESP_GET_TRACKER_END                         "<REP GET END %s>\n"
 
 // Peer request a portion of the file from another peer. 1024 byte max limit
-// arugments: filename, start byte, end byte
+// arguments: filename, start byte (inclusive), end byte (exclusive)
 #define REQ_PEER_GET_FILE_CHUNK                   "<GET %s %llu %llu>\n"
 
 // Peer success response on sending a file portion to another peer
